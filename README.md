@@ -2,10 +2,7 @@
 
 This repository contains **PSI-JEPA**, a Joint-Embedding Predictive Architecture for predicting bound eigenstates of one-dimensional Schrödinger operators. The project is organized under `Psi_Jepa_project/` within the collaborative repository.
 
-This repository accompanies the manuscript **Psi_Jepa (provisory name)**.
-
-- **Publication status:** Not yet published.
-- **DOI:** Not yet available.
+This repository accompanies the manuscript **Psi_Jepa **
 
 Given a sampled potential, a spatial grid, and operator metadata, the model predicts energies, wavefunctions, and probability densities. Inference does not require reference eigenvalues, reference eigenfunctions, or potential-family labels. The current configuration predicts 11 states, indexed from `n = 0` to `10`.
 
