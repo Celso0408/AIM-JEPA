@@ -1,0 +1,42 @@
+{
+  "normalization_hash": "5bedb47623da907296bcfe4931a1e6384a23bb73ec74b1036ee7c8dfb0924cfe",
+  "checkpoints": {
+    "best.pt": {
+      "role": "validation_best",
+      "file_sha256": "c0ca5a7e1ee88d5f526f8c4e960ddc1a2c7a4eb779d2290caeca2ec65286e7f1",
+      "model_state_sha256": "95832b4cde63f94e6f7c9a5f586f9a4d1c4a96911a32ef65507bf78a240edacb",
+      "state_origin": {
+        "stage": "G_joint_finetune",
+        "stage_epoch": 16,
+        "global_step": 36320,
+        "global_epoch": 160,
+        "stage_update": 3859,
+        "history_row_index": 159,
+        "selection": "thresholded_full_state_validation_selection"
+      }
+    },
+    "last.pt": {
+      "role": "literal_last",
+      "file_sha256": "8f4aaf6bcaae0c4ed219b698dfa326dbc32ab0ee3c9a87be2f63a366392a019b",
+      "model_state_sha256": "db449b89d4598c1291436a2587ca6819f3c649ae683fbc8c2f364e34a34548ee",
+      "state_origin": {
+        "stage": "G_joint_finetune",
+        "stage_epoch": 23,
+        "global_step": 37909,
+        "global_epoch": 167,
+        "stage_update": 5448,
+        "history_row_index": 166,
+        "selection": "literal_last_optimizer_update_before_stage_rollback"
+      }
+    },
+    "solution_autoencoder.pt": {
+      "role": "solution_autoencoder_best",
+      "file_sha256": "0b000f2b5d0f4791dd651da3fa43b69e4e594f67a5ab497e9457a1279c283170",
+      "model_state_sha256": "b2d4203791419bc4a8afed2539faffb6a0085b05c7caecace67001306bd7e04d",
+      "state_origin": {
+        "stage": "B_solution_autoencoder",
+        "stage_epoch": 23
+      }
+    }
+  }
+}

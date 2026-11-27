@@ -1,0 +1,69 @@
+index,test,status,seconds
+1,Hierarchical train-only U normalization,PASS,44.87790615402628
+2,Per-state physics hysteresis and progressive epochs,PASS,0.001518297998700291
+3,Nested projector rotation invariance and isolation,PASS,0.0025502750067971647
+4,Selective Ritz gradients survive exact degeneracy,PASS,0.0007061840151436627
+5,Independent module clipping and accumulation,PASS,0.00258601299719885
+6,Active-state losses exclude inactive targets,PASS,0.6835288209840655
+7,Infinite-box analytical energies,PASS,8.431996684521437e-05
+8,Infinite-box analytical wavefunctions,PASS,0.0003872320521622896
+9,Harmonic-oscillator energies,PASS,0.000868185015860945
+10,Half/full oscillator equivalence,PASS,0.00012500101001933217
+11,Radial analytical cases,PASS,0.000539181986823678
+12,Reference normalization,PASS,0.007541131984908134
+13,Reference orthogonality,PASS,0.003623780037742108
+14,Correct node counts,PASS,0.01458422903669998
+15,Grid refinement,PASS,0.00013847200898453593
+16,Domain enlargement,PASS,7.803004700690508e-05
+17,Reference-to-model-grid projection,PASS,0.002924206026364118
+18,Model-grid state resolution,PASS,0.0029655270045623183
+19,Global-sign invariance,PASS,0.4080784709658474
+20,Exact rho = psi squared,PASS,0.0703312840196304
+21,Correct physical boundary locations,PASS,0.035085661977063864
+22,No group leakage,PASS,0.0007772839744575322
+23,No augmentation-parent leakage,PASS,0.0023401129874400795
+24,No exact duplicate leakage,PASS,0.0018353299819864333
+25,Near-duplicate signature semantics,PASS,0.00143086799653247
+26,Near-duplicate checks,PASS,5.177996354177594e-05
+27,Constant potential-shift covariance,PASS,0.22213908599223942
+28,Translation and Schrödinger-dilation covariance,PASS,0.2330604750313796
+29,Exact reflection round trip,PASS,0.002883615030441433
+30,Target-free inference,PASS,0.2629303900175728
+31,Target encoder has no gradients,PASS,5.3819967433810234e-05
+32,Target encoder distinct from online,PASS,2.469983883202076e-06
+33,Target encoder distinct from potential,PASS,1.949956640601158e-06
+34,EMA target parameters update after optimizer steps,PASS,0.0028844859916716814
+35,No exact target latent reaches main decoder,PASS,0.34873686800710857
+36,Topology decoder configuration and parameter accounting,PASS,0.0011058759992010891
+37,Exact spectra fit inside operator-scaled ground/log-gap coordinates,PASS,0.0014019280206412077
+38,Topology decoder enforces positive amplitude and exact Sturm phase,PASS,0.16014934796839952
+39,Topology reflection transforms amplitude phase and waveform,PASS,0.1276009589782916
+40,Topology node lobe and phase-resolution losses have constructed-case behavior,PASS,0.11877190100494772
+41,Both decoder types checkpoint and serialize target-free inference,PASS,0.4616624300251715
+42,Operator-scaled ordered energies and exact/Rayleigh consistency,PASS,0.3020874540088698
+43,Refinement configuration supports DEVELOPMENT and STANDARD,PASS,0.0002188009675592184
+44,Zero-depth and zero-learned-modulation identity,PASS,0.08618362300330773
+45,Residual feedback matches the Ritz weak operator,PASS,0.08398778998525813
+46,Every committed refinement iterate preserves physical constraints,PASS,0.2289959750487469
+47,Monotonic refinement safeguard rejects unsafe proposals,PASS,0.0002765110111795366
+48,Non-finite proposals and unattempted slots cannot poison refinement losses,PASS,0.0008184250327758491
+49,Three-step refinement has finite end-to-end gradients,PASS,0.2267410220229067
+50,Bidirectional graph edges,PASS,0.011775824998039752
+51,No cross-batch edges,PASS,0.00027029099874198437
+52,Graph permutation equivariance,PASS,0.02123044600011781
+53,Padded-node exclusion,PASS,0.13264732802053913
+54,Multiple grid resolutions,PASS,0.08638635301031172
+55,Refinement is stable to mixed-resolution padding and isolated across peers,PASS,0.5710158289875835
+56,Nonuniform grids,PASS,0.11025874497136101
+57,Distant-potential perturbation sensitivity,PASS,0.036731811007484794
+58,Chebyshev trusted recurrence values,PASS,0.00039906200254336
+59,Legendre trusted recurrence values,PASS,0.0003050310187973082
+60,Normalized-Hermite trusted recurrence values,PASS,0.0003036220441572368
+61,Finite gradients for all bases,PASS,0.0020453910110518336
+62,Dense KAN shapes and serialization,PASS,0.0018897800473496318
+63,"Factorized KAN shapes, rank, and serialization",PASS,0.0016648989985696971
+64,Differentiable weighted orthonormalization,PASS,0.0008077349630184472
+65,Stable near-carrier orthonormalization gradient,PASS,0.00094466598238796
+66,Tiny-batch overfit,PASS,80.99337501602713
+67,Shortest end-to-end train/evaluate/infer path,PASS,0.4163514260435477
+68,Per-iteration refinement trace and exported metrics are complete,PASS,0.7697666140156798

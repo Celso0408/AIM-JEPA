@@ -1,3 +1,4 @@
+import multiprocessing
 """Generated from the original notebook; execute through main.py."""
 
 # %% [notebook cell 23]
@@ -187,28 +188,37 @@ def generate_complete_state_core()->tuple[list[dict[str,Any]],pd.DataFrame]:
                          if CFG.mode=="QUICK" else TRAIN_FAMILIES)
     # Pre-window caches are deliberately not imported: their domains and schemas are
     # incompatible with the target-free operator-window contract.
-    for family in generation_families:
-        fi=PRIMARY_FAMILY_ORDER.index(family)
-        accepted_before_family=len(accepted)
-        needed=CFG.preset.per_family; exponent=int(math.ceil(math.log2(max(2,needed*CFG.max_generation_attempts))))
+    needed=CFG.preset.per_family
+    # Each family is an independent sequential Sobol sweep.  Families run in parallel
+    # (fork_map) and are concatenated in the original family order, so the accepted
+    # list and rejection ledger match the sequential construction.
+    def _generate_family(family:str)->tuple[list[dict[str,Any]],list[dict[str,Any]]]:
+        fi=PRIMARY_FAMILY_ORDER.index(family); family_accepted=[]; family_rejected=[]
+        exponent=int(math.ceil(math.log2(max(2,needed*CFG.max_generation_attempts))))
         if family=="rose_morse":
             # Rose-Morse needs a larger Sobol budget in QUICK to find enough valid
             # low-tail, well-projected examples.
             exponent=max(exponent,7)
         points=qmc.Sobol(16,scramble=True,seed=CFG.seed+101*fi).random_base2(exponent)
         for j,u in enumerate(points):
-            if sum(r["family"]==family for r in accepted)>=needed: break
+            if len(family_accepted)>=needed: break
             base_id=f"sobol-{fi:02d}-{j:05d}"
             try:
-                accepted.append(create_complete_record(make_spec(family,u,base_id)))
+                family_accepted.append(create_complete_record(make_spec(family,u,base_id)))
             except Exception as exc:
-                rejected.append({"family":family,"base_id":base_id,"reason":str(exc)})
-        count=sum(r["family"]==family for r in accepted)
-        if count<needed:
-            reasons=[row for row in rejected if row["family"]==family]
-            raise RuntimeError(f"complete_state_core could accept only {count}/{needed} records for {family}: {reasons}")
-        if REUSE_DEBUG_NUMERICAL_CACHE and len(accepted)>accepted_before_family:
+                family_rejected.append({"family":family,"base_id":base_id,"reason":str(exc)})
+        return family_accepted,family_rejected
+    pending=[family for family in generation_families if sum(r["family"]==family for r in accepted)<needed]
+    print("generating complete_state_core",{"pending_families":len(pending),"cpu_workers":CPU_WORKERS})
+    for family,(family_accepted,family_rejected) in zip(pending,fork_map(_generate_family,pending)):
+        accepted.extend(family_accepted); rejected.extend(family_rejected)
+        if len(family_accepted)<needed:
+            raise RuntimeError(f"complete_state_core could accept only {len(family_accepted)}/{needed} records for {family}: {family_rejected}")
+        if REUSE_DEBUG_NUMERICAL_CACHE and family_accepted:
             atomic_pickle_save({"cache_key":numerical_cache_key,"records":accepted,"rejected":rejected},partial_path)
+    order={family:index for index,family in enumerate(generation_families)}
+    accepted=sorted(accepted,key=lambda r:order[r["family"]])
+    rejected=sorted(rejected,key=lambda r:order[r["family"]])
     return accepted,pd.DataFrame(rejected,columns=["family","base_id","reason"])
 
 
@@ -538,12 +548,10 @@ def generate_held_out_family(family:str,count:int,seed_offset:int)->tuple[list[d
 
 
 unseen_records=[]; reparameterized_records=[]; held_out_rejections=[]
-for family_index,f in enumerate(UNSEEN_ANALYTICAL_FAMILIES):
-    family_rows,failures=generate_held_out_family(f,CFG.unseen_per_family,7001+101*family_index)
-    unseen_records.extend(family_rows); held_out_rejections.extend(failures)
-for family_index,f in enumerate(REPARAMETERIZED_SEEN_FAMILIES):
-    family_rows,failures=generate_held_out_family(f,max(1,min(CFG.unseen_per_family,16)),8101+101*family_index)
-    reparameterized_records.extend(family_rows); held_out_rejections.extend(failures)
+held_out_jobs=([("unseen",f,CFG.unseen_per_family,7001+101*i) for i,f in enumerate(UNSEEN_ANALYTICAL_FAMILIES)]+
+               [("reparameterized",f,max(1,min(CFG.unseen_per_family,16)),8101+101*i) for i,f in enumerate(REPARAMETERIZED_SEEN_FAMILIES)])
+for (kind,_,_,_),(family_rows,failures) in zip(held_out_jobs,fork_map(lambda job:generate_held_out_family(*job[1:]),held_out_jobs)):
+    (unseen_records if kind=="unseen" else reparameterized_records).extend(family_rows); held_out_rejections.extend(failures)
 pd.DataFrame(held_out_rejections,columns=["family","base_id","reason"]).to_csv(OUT/"held_out_rejections.csv",index=False)
 training_fingerprints={kind:{r[kind] for r in records} for kind in ("potential_fingerprint","affine_fingerprint","reflection_fingerprint")}
 for kind,known in training_fingerprints.items():
@@ -650,24 +658,34 @@ def operator_only_record(record:Mapping[str,Any],include_continuum_threshold:boo
 
 def build_graph_edges(x:torch.Tensor,node_mask:torch.Tensor,potential_valid:torch.Tensor,
                       dilations:Sequence[int]=CFG.graph_dilations)->tuple[torch.Tensor,torch.Tensor]:
-    B,N=x.shape; pairs=[]; attrs=[]
+    """Vectorized edge construction; order and float32 values match the per-edge loop."""
+    B,N=x.shape; x_np=x.detach().cpu().numpy(); valid_np=potential_valid.detach().cpu().numpy().astype(bool)
+    counts=node_mask.sum(dim=1).tolist(); pair_blocks=[]; attr_blocks=[]
     for b in range(B):
-        n=int(node_mask[b].sum()); length=float(x[b,n-1]-x[b,0]); local=x[b,1:n]-x[b,:n-1]
+        n=int(counts[b]); xb=x_np[b,:n]; length=float(xb[n-1]-xb[0]); local=xb[1:]-xb[:-1]; norm=max(length,1e-12)
         for dilation in (0,*dilations):
             if dilation==0:
-                iterator=((i,i) for i in range(n))
+                src=dst=np.arange(n)
             else:
-                iterator=((i,i+dilation) for i in range(max(0,n-dilation)))
-            for i,j in iterator:
-                directions=((i,j),) if i==j else ((i,j),(j,i))
-                for src,dst in directions:
-                    dx=float(x[b,dst]-x[b,src]); adx=abs(dx); hs=float(local[min(src,n-2)]) if n>1 else length
-                    hd=float(local[min(dst,n-2)]) if n>1 else length
-                    pairs.append((b*N+src,b*N+dst))
-                    attrs.append((dx/max(length,1e-12),adx/max(length,1e-12),math.log(adx/max(length,1e-12)+1e-8),
-                                  0.0 if dx==0 else math.copysign(1.0,dx),dilation/max(max(dilations),1),
-                                  math.log((hs+1e-12)/(hd+1e-12)),float(potential_valid[b,src] and potential_valid[b,dst])))
-    return torch.tensor(pairs,dtype=torch.long).T.contiguous(),torch.tensor(attrs,dtype=torch.float32)
+                count=max(0,n-dilation); first=np.arange(count); second=first+dilation
+                src=np.empty(2*count,dtype=np.int64); dst=np.empty(2*count,dtype=np.int64)
+                src[0::2]=first; src[1::2]=second; dst[0::2]=second; dst[1::2]=first
+            if len(src)==0: continue
+            dx=(xb[dst]-xb[src]).astype(np.float64); adx=np.abs(dx); relative=adx/norm
+            if n>1:
+                hs=local[np.minimum(src,n-2)].astype(np.float64); hd=local[np.minimum(dst,n-2)].astype(np.float64)
+            else:
+                hs=hd=np.full(len(src),length,dtype=np.float64)
+            spacing_ratio=(hs+1e-12)/(hd+1e-12)
+            if np.any(spacing_ratio<=0): raise ValueError("math domain error")
+            attr=np.empty((len(src),7),dtype=np.float64)
+            attr[:,0]=dx/norm; attr[:,1]=relative; attr[:,2]=np.log(relative+1e-8)
+            attr[:,3]=np.where(dx==0,0.0,np.copysign(1.0,dx)); attr[:,4]=dilation/max(max(dilations),1)
+            attr[:,5]=np.log(spacing_ratio); attr[:,6]=(valid_np[b,src]&valid_np[b,dst]).astype(np.float64)
+            pair_blocks.append(np.stack((b*N+src,b*N+dst),axis=1)); attr_blocks.append(attr)
+    pairs=np.concatenate(pair_blocks,axis=0).astype(np.int64)
+    attrs=np.concatenate(attr_blocks,axis=0).astype(np.float32)
+    return torch.from_numpy(pairs).T.contiguous(),torch.from_numpy(attrs)
 
 
 def collate_records(rows:Sequence[Mapping[str,Any]],include_targets:bool=True,
@@ -756,12 +774,18 @@ def training_resampled_record(record:Mapping[str,Any],ratio:float,power:float)->
 class HamiltonianDataset(Dataset):
     """Stateless, epoch-keyed train transforms; validation/test records stay immutable."""
     def __init__(self,rows:Sequence[Mapping[str,Any]],augment:bool=False):
-        self.rows=list(rows); self.augment=augment; self.epoch=0; self.resample_cache:dict[tuple[str,int],dict[str,Any]]={}; self.resample_failures=[]
-    def set_epoch(self,epoch:int)->None: self.epoch=int(epoch)
+        self.rows=list(rows); self.augment=augment; self.resample_cache:dict[tuple[str,int],dict[str,Any]]={}; self.resample_failures=[]
+        # Shared memory: persistent DataLoader workers must see set_epoch() from the main process.
+        self._shared_epoch=multiprocessing.get_context("fork").RawValue("q",0); self._resample_cache_epoch=0
+    @property
+    def epoch(self)->int: return int(self._shared_epoch.value)
+    def set_epoch(self,epoch:int)->None: self._shared_epoch.value=int(epoch)
     def __len__(self)->int: return len(self.rows)
     def __getitem__(self,index:int)->Mapping[str,Any]:
         base=self.rows[index]
         if not self.augment: return base
+        # Entries are keyed by epoch, so older ones are never read again; a long-lived worker must drop them.
+        if self._resample_cache_epoch!=self.epoch: self.resample_cache.clear(); self._resample_cache_epoch=self.epoch
         digest=hashlib.sha256(f"{CFG.seed}|{self.epoch}|{base['group_id']}".encode()).digest()
         rng=np.random.default_rng(int.from_bytes(digest[:8],"little")); out=base
         if rng.random()<CFG.dilation_probability:
@@ -799,14 +823,44 @@ def collate_training_records(rows:Sequence[Mapping[str,Any]])->dict[str,Any]:
     return batch
 
 
-def make_loader(rows:Sequence[Mapping[str,Any]],shuffle:bool,include_targets:bool=True)->DataLoader:
-    generator=torch.Generator().manual_seed(CFG.seed)
+def _loader_worker_init(_worker_id:int)->None:
+    reset_child_signals()
+    torch.set_num_threads(1)
+    try:
+        from threadpoolctl import threadpool_limits
+        threadpool_limits(1)
+    except ImportError:
+        pass
+
+
+class ReusableWorkerLoader(DataLoader):
+    """DataLoader with persistent workers and the generator stream of a non-persistent one.
+
+    A new iterator draws one base seed from the generator, but a reused iterator does not.
+    Drawing it here keeps the shuffled batch order identical to recreating the workers.
+    """
+    def __iter__(self):
+        if self.persistent_workers and self.num_workers>0 and self._iterator is not None:
+            torch.empty((),dtype=torch.int64).random_(generator=self.generator)
+        return super().__iter__()
+
+
+def make_loader(rows:Sequence[Mapping[str,Any]],shuffle:bool,include_targets:bool=True,
+                persistent:bool=False,generator:torch.Generator|None=None)->DataLoader:
+    generator=torch.Generator().manual_seed(CFG.seed) if generator is None else generator
     dataset=HamiltonianDataset(rows,augment=shuffle and include_targets)
     collate_fn=collate_training_records if shuffle and include_targets else lambda batch:collate_records(batch,include_targets=include_targets)
-    batch_size=TRAINING_MICROBATCH_SIZE if shuffle and include_targets else EVALUATION_BATCH_SIZE
-    return DataLoader(dataset,batch_size=min(batch_size,max(1,len(rows))),shuffle=shuffle,
+    batch_size=min(TRAINING_MICROBATCH_SIZE if shuffle and include_targets else EVALUATION_BATCH_SIZE,max(1,len(rows)))
+    # Workers only pay off when the loader yields more than one batch.  They are not
+    # persistent: each epoch's iterator is created after set_epoch(), so workers see the
+    # correct augmentation epoch.  Batch order comes from the main-process sampler.
+    workers=DATALOADER_WORKERS if math.ceil(len(rows)/batch_size)>1 else 0
+    extra=({"num_workers":workers,"multiprocessing_context":"fork","worker_init_fn":_loader_worker_init,
+            "persistent_workers":persistent}
+           if workers>0 else {"num_workers":0})
+    return ReusableWorkerLoader(dataset,batch_size=batch_size,shuffle=shuffle,
                       collate_fn=collate_fn,generator=generator,
-                      num_workers=0,pin_memory=DEVICE.type=="cuda")
+                      pin_memory=DEVICE.type=="cuda",**extra)
 
 
 loaders={name:make_loader(rows,shuffle=name=="train") for name,rows in splits.items()}

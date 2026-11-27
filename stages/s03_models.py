@@ -263,9 +263,12 @@ def safe_weighted_cholesky_orthonormalize_torch(psi:torch.Tensor,w:torch.Tensor,
     gram=torch.einsum("bkn,bn,bjn->bkj",psi,w,psi).float(); K=gram.shape[-1]
     identity=torch.eye(K,device=gram.device,dtype=gram.dtype)[None].expand_as(gram)
     scale=torch.diagonal(gram,dim1=-2,dim2=-1).mean(-1).clamp_min(1.0)
-    factor,info=torch.linalg.cholesky_ex(gram+jitter*scale[:,None,None]*identity); success=info==0
-    safe_factor=torch.where(success[:,None,None],factor,identity)
-    solved=torch.linalg.solve_triangular(safe_factor,psi.float(),upper=False).to(psi.dtype)
+    regularized=gram+jitter*scale[:,None,None]*identity
+    # Test first and factor a well-posed matrix: backpropagating through a failed
+    # Cholesky yields NaN gradients even when torch.where discards its output.
+    with torch.no_grad(): success=torch.linalg.cholesky_ex(regularized)[1]==0
+    factor,_=torch.linalg.cholesky_ex(torch.where(success[:,None,None],regularized,identity))
+    solved=torch.linalg.solve_triangular(factor,psi.float(),upper=False).to(psi.dtype)
     finite=torch.isfinite(solved).flatten(1).all(-1); success=success&finite
     return torch.where(success[:,None,None],solved,psi),success
 
@@ -322,8 +325,10 @@ class TopologyPhaseDecoder(nn.Module):
     """
     def __init__(self,hidden:int,use_kan:bool,phase_q_min:float=CFG.phase_q_min,
                  phase_logit_clip:float=CFG.phase_logit_clip,
-                 amplitude_log_clip:float=CFG.amplitude_log_clip):
+                 amplitude_log_clip:float=CFG.amplitude_log_clip,
+                 phase_gauge_offset:float=CFG.phase_gauge_offset):
         super().__init__(); self.phase_q_min=float(phase_q_min); self.phase_logit_clip=float(phase_logit_clip); self.amplitude_log_clip=float(amplitude_log_clip)
+        self.phase_gauge_offset=float(phase_gauge_offset)
         self.field=FeedForwardBlock(hidden,hidden,use_kan,"decoder")
         self.amplitude_head=nn.Linear(hidden,1); self.phase_density_head=nn.Linear(hidden,1)
         nn.init.normal_(self.amplitude_head.weight,std=0.002); nn.init.zeros_(self.amplitude_head.bias)
@@ -341,7 +346,12 @@ class TopologyPhaseDecoder(nn.Module):
             # Bound the learned logit by construction.  Together with q_min this keeps
             # the density ratio finite for every finite network output while preserving
             # smooth, non-saturating gradients around the learned operating range.
-            g_bounded=self.phase_logit_clip*torch.tanh(g/self.phase_logit_clip)
+            # The phase density is normalized, so a constant shift of g has no physical
+            # meaning. Removing it keeps every state channel in softplus's multiplicative
+            # regime, where it cannot drift while the state is outside the curriculum.
+            w_valid=w_t*valid
+            g_mean=(g*w_valid[:,None]).sum(-1,keepdim=True)/w_valid.sum(-1,keepdim=True)[:,None].clamp_min(1e-12)
+            g_bounded=self.phase_logit_clip*torch.tanh((g-g_mean)/self.phase_logit_clip)+self.phase_gauge_offset
             q_raw=(self.phase_q_min+F.softplus(g_bounded))*valid[:,None]
             raw_increment=0.5*(q_raw[...,1:]+q_raw[...,:-1])*dt[:,None]*interval_valid[:,None]
             raw_integral=raw_increment.sum(-1,keepdim=True).clamp_min(torch.finfo(torch.float32).eps)
@@ -768,10 +778,30 @@ def detached_topology_diagnostics(psi:torch.Tensor,batch:Mapping[str,torch.Tenso
     B,K,_=psi_cpu.shape; counts=np.zeros((B,K),dtype=np.int64); min_intervals=np.zeros((B,K),dtype=np.int64)
     min_mass=np.zeros((B,K),dtype=np.float64); valid=np.ones((B,K),dtype=bool)
     for b in range(B):
-        n_valid=int(lengths[b]); x=x_cpu[b,:n_valid]
+        n_valid=int(lengths[b]); x=x_cpu[b,:n_valid]; x_double=x.astype(np.float64)
+        increasing=bool(np.isfinite(x_double).all() and np.all(np.diff(x_double)>0))
+        midpoints_double=(.5*(x[:-1]+x[1:])).astype(np.float64)
         for state in range(K):
             y=canonical_global_sign(psi_cpu[b,state,:n_valid]); nodes=node_positions(x,y)
             counts[b,state]=len(nodes)
+            y_double=y.astype(np.float64)
+            if increasing and np.isfinite(y_double).all():
+                # Same arithmetic as the general path below, without per-lobe masks and re-validation.
+                boundaries=np.concatenate(([x_double[0]],nodes,[x_double[-1]]))
+                intervals=np.diff(np.searchsorted(midpoints_double,boundaries,side="left"))
+                min_intervals[b,state]=int(intervals.min())
+                boundary_wave=np.interp(boundaries,x_double,y_double)
+                starts=np.searchsorted(x_double,boundaries[:-1],side="right"); stops=np.searchsorted(x_double,boundaries[1:],side="left")
+                masses=[]
+                for lobe in range(len(boundaries)-1):
+                    start,stop=starts[lobe],stops[lobe]
+                    points=np.concatenate((boundaries[lobe:lobe+1],x_double[start:stop],boundaries[lobe+1:lobe+2]))
+                    density=np.concatenate((boundary_wave[lobe:lobe+1],y_double[start:stop],boundary_wave[lobe+1:lobe+2]))**2
+                    masses.append(float(np.sum(0.5*(density[1:]+density[:-1])*np.diff(points),dtype=np.float64)))
+                min_mass[b,state]=min(masses)
+                valid[b,state]=(counts[b,state]==state and min_intervals[b,state]>=minimum_intervals and
+                                min_mass[b,state]>=minimum_lobe_mass)
+                continue
             boundaries=np.concatenate(([x[0]],nodes,[x[-1]]))
             midpoints=.5*(x[:-1]+x[1:])
             intervals=np.asarray([np.count_nonzero((midpoints>=boundaries[lobe])&(midpoints<boundaries[lobe+1]))

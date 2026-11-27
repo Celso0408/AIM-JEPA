@@ -46,9 +46,72 @@ PRESETS = {
     "DEVELOPMENT": ModePreset(32, 513, 129, 257, 72, 24, 6, 18, 12, 8, 6, 8, (7, 17, 29)),
     "STANDARD": ModePreset(128, 1025, 257, 513, 128, 32, 24, 80, 40, 30, 3, 5, (7, 17, 29)),
     "FULL": ModePreset(192, 2049, 513, 1025, 160, 60, 30, 80, 40, 30, 5, 10, (7, 17, 29)),
+    # HIGH_FULL: FULL data, grids, model and tests with every training-epoch budget doubled
+    # (autoencoder, JEPA, supervised 3->6->11, physics ramp, joint fine-tuning).
+    "HIGH_FULL": ModePreset(192, 2049, 513, 1025, 160, 120, 60, 160, 80, 60, 5, 10, (7, 17, 29)),
 }
 
 PROJECT_DIR = Path(__file__).resolve().parent
+
+# ============================================================================
+# PARALELISMO EM CPU (geração numérica e DataLoader)
+# ============================================================================
+
+CPU_WORKERS = max(1, int(os.environ.get("PSI_JEPA_CPU_WORKERS", os.cpu_count() or 1)))
+DATALOADER_WORKERS = max(0, int(os.environ.get("PSI_JEPA_DATALOADER_WORKERS", "8")))
+
+_FORK_TASK = None
+_FORK_ITEMS = None
+
+
+def reset_child_signals() -> None:
+    """Child processes must not run the pipeline's ledger-writing signal handler."""
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, signal.SIG_DFL)
+
+
+def _fork_initializer() -> None:
+    reset_child_signals()
+    try:
+        from threadpoolctl import threadpool_limits
+        threadpool_limits(1)
+    except ImportError:  # pragma: no cover - optional dependency
+        pass
+    try:
+        import torch
+        torch.set_num_threads(1)
+    except Exception:  # pragma: no cover
+        pass
+
+
+def _fork_call(index: int):
+    return _FORK_TASK(_FORK_ITEMS[index])
+
+
+def fork_map(task, items, workers: int | None = None):
+    """Ordered map over fork-inherited processes.
+
+    Stage functions live in an exec namespace and cannot be pickled by reference, so
+    the task and the items are inherited through fork; only integer indices and the
+    (picklable) results cross the process boundary.  Results are yielded in input
+    order.  Child processes never touch CUDA.
+    """
+    global _FORK_TASK, _FORK_ITEMS
+    items = list(items)
+    workers = CPU_WORKERS if workers is None else max(1, int(workers))
+    workers = min(workers, len(items))
+    if workers <= 1:
+        for item in items:
+            yield task(item)
+        return
+    import multiprocessing
+    _FORK_TASK, _FORK_ITEMS = task, items
+    try:
+        with multiprocessing.get_context("fork").Pool(workers, initializer=_fork_initializer) as pool:
+            for result in pool.imap(_fork_call, range(len(items)), chunksize=1):
+                yield result
+    finally:
+        _FORK_TASK = _FORK_ITEMS = None
 STAGE_DIR = PROJECT_DIR / "stages"
 STAGES = ("s00_bootstrap.py", "s01_physics.py", "s02_data.py", "s03_models.py",
     "s04_validation.py", "s05_training.py", "s08_latent_diagnostics.py", "s06_evaluation.py", "s07_reports.py",
@@ -115,7 +178,7 @@ def make_log_path(mode: str) -> Path:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("QUICK", "DEVELOPMENT", "STANDARD", "FULL"))
+    parser.add_argument("--mode", type=str.upper, choices=tuple(PRESETS))
     parser.add_argument("--seed", type=int)
     parser.add_argument("--restart", action="store_true", help="Ignore resumable training state.")
     parser.add_argument("--stop-after", choices=STAGES, help="Useful for validating one pipeline boundary.")
@@ -144,6 +207,10 @@ def main() -> None:
         "load_torch_checkpoint": load_torch_checkpoint,
         "ModePreset": ModePreset,
         "PRESETS": PRESETS,
+        "fork_map": fork_map,
+        "reset_child_signals": reset_child_signals,
+        "CPU_WORKERS": CPU_WORKERS,
+        "DATALOADER_WORKERS": DATALOADER_WORKERS,
     }
     ledger_path = PROJECT_DIR / "pipeline_state.json"
     recover_stale_run(ledger_path)

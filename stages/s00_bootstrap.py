@@ -64,14 +64,36 @@ except Exception:  # pragma: no cover - fallback for direct imports
         "DEVELOPMENT": ModePreset(32, 513, 129, 257, 72, 24, 6, 18, 12, 8, 6, 8, (7, 17, 29)),
         "STANDARD": ModePreset(128, 1025, 257, 513, 128, 32, 24, 80, 40, 30, 3, 5, (7, 17, 29)),
         "FULL": ModePreset(192, 2049, 513, 1025, 160, 60, 30, 80, 40, 30, 5, 10, (7, 17, 29)),
+        # HIGH_FULL: FULL data, grids, model and tests with every training-epoch budget doubled
+        # (autoencoder, JEPA, supervised 3->6->11, physics ramp, joint fine-tuning).
+        "HIGH_FULL": ModePreset(192, 2049, 513, 1025, 160, 120, 60, 160, 80, 60, 5, 10, (7, 17, 29)),
     }
 else:
     ModePreset = _ModePreset
     PRESETS = _PRESETS
 
+try:
+    from main import (fork_map as _fork_map, reset_child_signals as _reset_child_signals,
+                      CPU_WORKERS as _CPU_WORKERS, DATALOADER_WORKERS as _DATALOADER_WORKERS)
+except Exception:  # pragma: no cover - sequential fallback for direct stage execution
+    def fork_map(task, items, workers=None):
+        for item in items:
+            yield task(item)
+
+    def reset_child_signals() -> None:
+        return None
+
+    CPU_WORKERS = 1
+    DATALOADER_WORKERS = 0
+else:
+    fork_map = globals().get("fork_map", _fork_map)
+    reset_child_signals = globals().get("reset_child_signals", _reset_child_signals)
+    CPU_WORKERS = int(globals().get("CPU_WORKERS", _CPU_WORKERS))
+    DATALOADER_WORKERS = int(globals().get("DATALOADER_WORKERS", _DATALOADER_WORKERS))
+
 # %% [notebook cell 5]
 RUN_MODE = os.environ.get("PSI_JEPA_RUN_MODE", "STANDARD").upper()
-RUN_MODE_OPTIONS = ("QUICK", "DEVELOPMENT", "STANDARD", "FULL")
+RUN_MODE_OPTIONS = ("QUICK", "DEVELOPMENT", "STANDARD", "FULL", "HIGH_FULL")
 BACKBONE_OPTIONS = ("direct_baseline", "gnn_mlp", "gnn_kan")
 KAN_BASIS_OPTIONS = ("chebyshev", "legendre", "hermite")
 DECODER_OPTIONS = ("spectral_sine_residual", "topology_phase")
@@ -114,6 +136,14 @@ except ValueError as exc:
     raise ValueError("PSI_JEPA_SEED must be an integer") from exc
 seed_everything(ACTIVE_SEED)
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# Optional per-process GPU memory cap (fraction of total device memory) so a run
+# cannot crowd out other jobs sharing the GPU.  Exceeding it raises a normal CUDA OOM.
+GPU_MEMORY_FRACTION = os.environ.get("PSI_JEPA_GPU_MEMORY_FRACTION")
+if GPU_MEMORY_FRACTION and torch.cuda.is_available():
+    _fraction = float(GPU_MEMORY_FRACTION)
+    if not 0.0 < _fraction <= 1.0:
+        raise ValueError("PSI_JEPA_GPU_MEMORY_FRACTION must lie in (0, 1]")
+    torch.cuda.set_per_process_memory_fraction(_fraction)
 ENVIRONMENT = {
     "python": sys.version.split()[0],
     "platform": platform.platform(),
@@ -126,6 +156,7 @@ ENVIRONMENT = {
     "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
     "deterministic_algorithms_enforced": torch.are_deterministic_algorithms_enabled(),
     "cublas_workspace_config": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+    "gpu_memory_fraction": GPU_MEMORY_FRACTION,
     "python_hash_seed_at_process_start": PYTHON_HASH_SEED_AT_PROCESS_START,
     "python_hash_seed_runtime_value": os.environ.get("PYTHONHASHSEED"),
 }
@@ -157,6 +188,7 @@ TINY_OVERFIT_POLICIES = {
     "DEVELOPMENT": TinyOverfitPolicy(.90, .40, 900,field_steps=240),
     "STANDARD": TinyOverfitPolicy(.90, .40, 1200,field_steps=300),
     "FULL": TinyOverfitPolicy(.90, .40, 1500,field_steps=360),
+    "HIGH_FULL": TinyOverfitPolicy(.90, .40, 1500,field_steps=360),
 }
 TINY_OVERFIT_SEED = 7
 
@@ -190,6 +222,7 @@ class Config:
     primary_output: str = "physics_selected"
     phase_q_min: float = 1e-3
     phase_logit_clip: float = 8.0
+    phase_gauge_offset: float = -2.0  # novo - Restrição de phase
     amplitude_log_clip: float = 6.0
     minimum_intervals_per_lobe: int = 3
     topology_min_lobe_mass: float = 1e-5
@@ -202,7 +235,10 @@ class Config:
     topology_log_amplitude_loss_weight: float = 0.5
     topology_target_carrier_floor: float = 1e-3
     topology_amplitude_target_clip_margin: float = 5e-2
-    topology_phase_smoothness_weight: float = 2e-4
+    # Disabled: the H1 penalty on log q charges the physical phase density, which falls
+    # toward zero at turning points, 10-20x more than a flattened one, and cancelled ~80%
+    # of the CDF supervision on degraded states (reports/report_12-11-2026.md).
+    topology_phase_smoothness_weight: float = 0.0
     topology_phase_resolution_weight: float = 0.04
     topology_amplitude_smoothness_weight: float = 2e-5
     topology_safeguard: bool = True
@@ -254,7 +290,9 @@ class Config:
     refinement_stagnation_tolerance: float = 1e-4
     refinement_stagnation_patience: int = 2
     early_stopping_min_delta: float = 1e-4
-    early_stopping_patience: int = 7
+    # None -> mode default: 7 epochs, or 14 in HIGH_FULL, whose doubled epoch budgets
+    # would otherwise let a short plateau end a long stage early.
+    early_stopping_patience: int | None = None
     reflection_probability: float = 0.50
     shift_probability: float = 0.25
     translation_probability: float = 0.25
@@ -270,6 +308,10 @@ class Config:
 
     def __post_init__(self) -> None:
         self.mode = self.mode.upper()
+        if self.early_stopping_patience is None:
+            self.early_stopping_patience = 14 if self.mode == "HIGH_FULL" else 7
+        if isinstance(self.early_stopping_patience, bool) or int(self.early_stopping_patience) < 1:
+            raise ValueError("early_stopping_patience must be a positive integer")
         if self.mode not in RUN_MODE_OPTIONS:
             raise ValueError(f"mode must be one of {RUN_MODE_OPTIONS}")
         if self.seed not in PRESETS[self.mode].seeds:
@@ -299,6 +341,8 @@ class Config:
             not math.isfinite(self.phase_logit_clip) or self.phase_logit_clip<=0 or
             not math.isfinite(self.amplitude_log_clip) or self.amplitude_log_clip<=0):
             raise ValueError("phase_q_min, phase_logit_clip, and amplitude_log_clip must be finite and strictly positive")
+        if not math.isfinite(self.phase_gauge_offset):
+            raise ValueError("phase_gauge_offset must be finite")
         if (isinstance(self.minimum_intervals_per_lobe,bool) or
             not isinstance(self.minimum_intervals_per_lobe,(int,np.integer)) or
             self.minimum_intervals_per_lobe<2):
@@ -372,15 +416,15 @@ class Config:
     def unseen_per_family(self) -> int:
         if self.ood_unseen_per_family > 0:
             return self.ood_unseen_per_family
-        return {"QUICK":1,"DEVELOPMENT":16,"STANDARD":64,"FULL":128}[self.mode]
+        return {"QUICK":1,"DEVELOPMENT":16,"STANDARD":64,"FULL":128,"HIGH_FULL":128}[self.mode]
 
 
 CFG = Config()
-TRAINING_MICROBATCH_SIZE = int(os.environ.get("PSI_JEPA_TRAINING_MICROBATCH_SIZE", min(CFG.batch_size, 2)))
+TRAINING_MICROBATCH_SIZE = int(os.environ.get("PSI_JEPA_TRAINING_MICROBATCH_SIZE", CFG.batch_size))
 if not 1 <= TRAINING_MICROBATCH_SIZE <= CFG.batch_size:
     raise ValueError("PSI_JEPA_TRAINING_MICROBATCH_SIZE must lie in [1, CFG.batch_size]")
 TRAINING_GRADIENT_ACCUMULATION = CFG.gradient_accumulation * math.ceil(CFG.batch_size / TRAINING_MICROBATCH_SIZE)
-EVALUATION_BATCH_SIZE = int(os.environ.get("PSI_JEPA_EVALUATION_BATCH_SIZE", min(CFG.batch_size, 2)))
+EVALUATION_BATCH_SIZE = int(os.environ.get("PSI_JEPA_EVALUATION_BATCH_SIZE", CFG.batch_size))
 if not 1 <= EVALUATION_BATCH_SIZE <= CFG.batch_size:
     raise ValueError("PSI_JEPA_EVALUATION_BATCH_SIZE must lie in [1, CFG.batch_size]")
 seed_everything(CFG.seed)
@@ -401,4 +445,5 @@ print(json.dumps({"run_mode": CFG.mode, "experiment": EXPERIMENT_NAME, "config_h
                   "training_microbatch_size":TRAINING_MICROBATCH_SIZE,
                   "evaluation_batch_size":EVALUATION_BATCH_SIZE,
                   "training_gradient_accumulation":TRAINING_GRADIENT_ACCUMULATION,
+                  "cpu_workers":CPU_WORKERS,"dataloader_workers":DATALOADER_WORKERS,
                   "deterministic_algorithms_enforced":torch.are_deterministic_algorithms_enabled()}, indent=2))

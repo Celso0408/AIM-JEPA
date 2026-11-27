@@ -999,19 +999,25 @@ def l2_project_states(x_ref: np.ndarray, psi_ref: np.ndarray, x_model: np.ndarra
     # The P1 mass matrix is exactly tridiagonal. Keeping it in banded form turns the
     # projection solve from O(N^3) dense algebra into O(N), which is essential for the
     # statistically sized held-out suites in STANDARD/FULL.
-    mass_diag=np.zeros(n_model,dtype=np.float64); mass_off=np.zeros(n_model-1,dtype=np.float64)
-    rhs = np.zeros((k_states, n_model), dtype=np.float64)
     qx, qw = np.polynomial.legendre.leggauss(8)
-    for element in range(n_model - 1):
-        xa, xb = x_model[element], x_model[element + 1]; h = xb - xa
-        for xi, weight in zip(qx, qw):
-            t = 0.5 * (xi + 1); xg = xa + h * t; phi = np.array([1-t, t]); scale = 0.5*h*weight
-            mass_diag[element]+=scale*phi[0]*phi[0]; mass_diag[element+1]+=scale*phi[1]*phi[1]
-            mass_off[element]+=scale*phi[0]*phi[1]
-            # Exact point evaluation of the reference P1 FEM field; this is used inside
-            # quadrature assembly and is not described as a conservative interpolation.
-            values = np.asarray([np.interp(xg,x_ref,row) for row in psi_ref])
-            rhs[:, [element, element+1]] += scale * values[:, None] * phi[None, :]
+    h=x_model[1:]-x_model[:-1]; t=0.5*(qx+1); phi0=1-t; phi1=t
+    xg=x_model[:-1,None]+h[:,None]*t[None,:]; scale=(0.5*h)[:,None]*qw[None,:]
+    def _ordered_sum(terms:np.ndarray)->np.ndarray:
+        # Each node accumulates its quadrature terms in element order. cumsum keeps that
+        # floating-point order, which np.sum's pairwise summation would not.
+        zeros=np.zeros((*terms.shape[:-1],1),dtype=np.float64)
+        return np.cumsum(np.concatenate((zeros,terms),axis=-1),axis=-1)[...,-1]
+    def _assemble(left:np.ndarray,right:np.ndarray)->np.ndarray:
+        # left/right: contributions of an element to its first/second node, by quadrature point.
+        return np.concatenate((_ordered_sum(left[...,:1,:]),
+                               _ordered_sum(np.concatenate((right[...,:-1,:],left[...,1:,:]),axis=-1)),
+                               _ordered_sum(right[...,-1:,:])),axis=-1)
+    mass_diag=_assemble((scale*phi0)*phi0,(scale*phi1)*phi1); mass_off=_ordered_sum((scale*phi0)*phi1)
+    # Exact point evaluation of the reference P1 FEM field; this is used inside
+    # quadrature assembly and is not described as a conservative interpolation.
+    values=np.stack([np.interp(xg.ravel(),x_ref,row) for row in psi_ref]).reshape(k_states,n_model-1,len(qx))
+    weighted_values=scale[None]*values
+    rhs=_assemble(weighted_values*phi0[None,None,:],weighted_values*phi1[None,None,:])
     coefficients = np.zeros((k_states, n_model), dtype=np.float64)
     interior=n_model-2; ab=np.zeros((3,interior),dtype=np.float64); ab[1]=mass_diag[1:-1]
     if interior>1:
@@ -1075,7 +1081,7 @@ def analytical_wavefunctions(spec: PotentialSpec, x: np.ndarray, states: Sequenc
 
 VALIDATION_POINTS = (np.full(16, 0.18), np.full(16, 0.50), np.full(16, 0.82))
 NUMERICAL_PROTECTIVE_CAPS={"energy_rel":2.5e-2,"infidelity":2e-2,"domain_rel":2.5e-2,"residual":6e-2,"analytic_rel":3e-2}
-RUN_MODE_OPTIONS = globals().get("RUN_MODE_OPTIONS", ("QUICK", "DEVELOPMENT", "STANDARD", "FULL"))
+RUN_MODE_OPTIONS = globals().get("RUN_MODE_OPTIONS", ("QUICK", "DEVELOPMENT", "STANDARD", "FULL", "HIGH_FULL"))
 MODE_CAPS={mode:dict(NUMERICAL_PROTECTIVE_CAPS) for mode in RUN_MODE_OPTIONS}
 # QUICK mode is a smoke-validation gate: it should catch gross numerical failures
 # without rejecting numerically stable families that are only marginal on the
@@ -1231,16 +1237,18 @@ def run_numerical_validation() -> pd.DataFrame:
             except Exception as exc:
                 print("ignoring unreadable partial numerical-validation cache",validation_partial_path,exc)
         completed_cases={(row["family"],row["parameter_level"]) for row in validation_rows}
-        for family in TRAIN_FAMILIES:
-            pending_levels=[(level,u) for level,u in zip(("low","middle","high"),VALIDATION_POINTS)
-                            if (family,level) not in completed_cases]
-            if not pending_levels: continue
-            print("validating", family)
-            for level,u in pending_levels:
-                try:
-                    validation_rows.append(refinement_validation(make_spec(family,u,base_id=level)))
-                except Exception as exc:
-                    raise RuntimeError(f"validation assembly failed for {family}/{level}: {exc}") from exc
+        pending_cases=[(family,level,u) for family in TRAIN_FAMILIES
+                       for level,u in zip(("low","middle","high"),VALIDATION_POINTS)
+                       if (family,level) not in completed_cases]
+        def _validate_case(case):
+            family,level,u=case
+            try:
+                return refinement_validation(make_spec(family,u,base_id=level))
+            except Exception as exc:
+                raise RuntimeError(f"validation assembly failed for {family}/{level}: {exc}") from exc
+        print("validating",{"pending_cases":len(pending_cases),"cpu_workers":CPU_WORKERS})
+        for (family,level,_),row in zip(pending_cases,fork_map(_validate_case,pending_cases)):
+                validation_rows.append(row)
                 if REUSE_DEBUG_NUMERICAL_CACHE:
                     temporary=validation_partial_path.with_name(validation_partial_path.name+".tmp")
                     with temporary.open("wb") as handle:

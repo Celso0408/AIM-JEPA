@@ -150,6 +150,9 @@ if ae_resume_payload is not None:
         ae_resume_payload=None
 
 
+# Workers start here, after every stage that can change data-related globals has run.
+for _loader_name,_shuffle in (("train",True),("val",False)):
+    loaders[_loader_name]=make_loader(splits[_loader_name],shuffle=_shuffle,persistent=True,generator=loaders[_loader_name].generator)
 ae_initial_validation=None; ae_best_validation=None; ae_best_state=None; ae_best_optimizer_state=None; ae_best_epoch=-1; ae_best_key=None; ae_epoch_metrics=[]
 if ae_resume_payload is None:
     ae_initial_validation=autoencoder_metrics(model,loaders["val"])
@@ -237,27 +240,57 @@ def validation_metric_score(metrics:Mapping[str,float])->float:
             .05*float(metrics["residual"])+.02*float(metrics["orthogonality"]))
 
 
+LAST_FAMILY_VALIDATION:dict[str,dict[str,float]]={}
+_FAMILY_VALIDATION_LOADERS:dict[int,DataLoader]={}
+
+
+def _accumulate_validation_batch(m:TrueSchrodingerJEPA,raw:Mapping[str,Any],totals:dict[str,float],active_states:int|None)->int:
+    b=to_device(raw); out=m.forward_training(b,detach_ritz_vectors=True)
+    _,terms=compute_losses(out,b,DEFAULT_LOSS_WEIGHTS,loss_model=m,active_states=active_states)
+    weight=len(raw["operator_records"])
+    for key,value in terms.items():
+        if value.ndim==0: totals[key]=totals.get(key,0.0)+weight*float(value)
+    return weight
+
+
+def family_validation_loader(loader:DataLoader)->DataLoader:
+    """One reusable worker pool whose batches match one per-family loader for each family."""
+    dataset=loader.dataset
+    if id(dataset) not in _FAMILY_VALIDATION_LOADERS:
+        indices_by_family:dict[str,list[int]]={}
+        for index,record in enumerate(dataset.rows): indices_by_family.setdefault(str(record["family"]),[]).append(index)
+        batches=[]
+        for group in sorted(indices_by_family):
+            indices=indices_by_family[group]; size=min(EVALUATION_BATCH_SIZE,max(1,len(indices)))
+            batches.extend(indices[start:start+size] for start in range(0,len(indices),size))
+        extra=({"num_workers":DATALOADER_WORKERS,"multiprocessing_context":"fork","worker_init_fn":_loader_worker_init,
+                "persistent_workers":True} if DATALOADER_WORKERS>0 and len(batches)>1 else {"num_workers":0})
+        _FAMILY_VALIDATION_LOADERS[id(dataset)]=ReusableWorkerLoader(
+            dataset,batch_sampler=batches,collate_fn=loader.collate_fn,generator=torch.Generator().manual_seed(CFG.seed),
+            pin_memory=DEVICE.type=="cuda",**extra)
+    return _FAMILY_VALIDATION_LOADERS[id(dataset)]
+
+
 def validation_summary(m:TrueSchrodingerJEPA,loader:DataLoader,active_states:int|None=None,
                        include_group_robustness:bool=True)->dict[str,float]:
     """Raw validation diagnostics; physics terms are never hidden by training ramps."""
     m.eval(); totals={}; count=0
     with torch.no_grad():
         for raw in loader:
-            b=to_device(raw); out=m.forward_training(b,detach_ritz_vectors=True)
-            _,terms=compute_losses(out,b,DEFAULT_LOSS_WEIGHTS,loss_model=m,active_states=active_states)
-            weight=len(raw["operator_records"]); count+=weight
-            for key,value in terms.items():
-                if value.ndim==0: totals[key]=totals.get(key,0.0)+weight*float(value)
+            weight=_accumulate_validation_batch(m,raw,totals,active_states); count+=weight
     result={key:value/max(count,1) for key,value in totals.items()}
     if include_group_robustness:
         rows=getattr(loader.dataset,"rows",None)
         if rows:
             groups=sorted({str(record["family"]) for record in rows})
-            group_scores=[]
-            for group in groups:
-                group_rows=[record for record in rows if str(record["family"])==group]
-                group_metrics=validation_summary(m,make_loader(group_rows,shuffle=False),active_states,False)
-                group_scores.append(validation_metric_score(group_metrics))
+            group_totals={group:{} for group in groups}; group_counts={group:0 for group in groups}
+            with torch.no_grad():
+                for raw in family_validation_loader(loader):
+                    group=str(raw["operator_records"][0]["family"])
+                    group_counts[group]+=_accumulate_validation_batch(m,raw,group_totals[group],active_states)
+            family_metrics={group:{key:value/max(group_counts[group],1) for key,value in group_totals[group].items()} for group in groups}
+            LAST_FAMILY_VALIDATION.clear(); LAST_FAMILY_VALIDATION.update(family_metrics)
+            group_scores=[validation_metric_score(family_metrics[group]) for group in groups]
             ordered=sorted(group_scores,reverse=True); hard_count=max(1,math.ceil(.25*len(ordered)))
             result["validation_global_score"]=validation_metric_score(result)
             result["validation_hard_group_score"]=float(np.mean(ordered[:hard_count]))
@@ -327,6 +360,30 @@ if resume_payload is not None:
         )
     if resume_mismatches:
         print("Ignoring incompatible training checkpoint",resume_mismatches); resume_payload=None
+stage_checkpoint_path=os.environ.get("PSI_JEPA_RESUME_STAGE_CHECKPOINT")
+if resume_payload is None and stage_checkpoint_path:
+    # Explicit opt-in: start from a stage boundary saved by another run. Config and code
+    # hashes may differ (that is the purpose); data, split, normalization and effective
+    # batch must match, and the provenance is recorded next to the outputs.
+    stage_payload=load_torch_checkpoint(Path(stage_checkpoint_path))
+    if stage_payload is None or stage_payload.get("checkpoint_role")!="stage_boundary":
+        raise RuntimeError(f"PSI_JEPA_RESUME_STAGE_CHECKPOINT is not a stage-boundary checkpoint: {stage_checkpoint_path}")
+    required={"dataset_manifest_hash":DATASET_MANIFEST_HASH,"split_manifest_hash":SPLIT_MANIFEST_HASH,
+              "normalization_hash":NORMALIZATION_HASH,
+              "effective_training_batch":TRAINING_MICROBATCH_SIZE*TRAINING_GRADIENT_ACCUMULATION}
+    found={"dataset_manifest_hash":stage_payload.get("dataset_manifest_hash"),"split_manifest_hash":stage_payload.get("split_manifest_hash"),
+           "normalization_hash":stage_payload.get("normalization_hash"),
+           "effective_training_batch":stage_payload.get("training_microbatch_size",0)*stage_payload.get("training_gradient_accumulation",0)}
+    stage_mismatches={key:(found[key],value) for key,value in required.items() if found[key]!=value}
+    if stage_mismatches: raise RuntimeError(f"stage checkpoint is incompatible with this run: {stage_mismatches}")
+    prior_microbatch=stage_payload.get("training_microbatch_size")
+    (OUT/"resumed_from_stage_checkpoint.json").write_text(json.dumps({
+        "source":str(Path(stage_checkpoint_path).resolve()),"completed_stage":stage_payload.get("completed_stage"),
+        "next_stage_index":int(stage_payload["stage_index"]),"source_config_hash":stage_payload.get("config_hash"),
+        "source_code_hash":stage_payload.get("code_hash"),"config_hash":CONFIG_HASH,"code_hash":CODE_HASH},indent=2))
+    print("STARTING FROM STAGE CHECKPOINT",{"source":stage_checkpoint_path,"completed_stage":stage_payload.get("completed_stage"),
+                                          "source_code_hash":stage_payload.get("code_hash"),"code_hash":CODE_HASH})
+    resume_payload=stage_payload
 if resume_payload is not None:
     model.load_state_dict(resume_payload["model_state"]); optimizer.load_state_dict(resume_payload["optimizer_state"])
     training_history=resume_payload["training_history"]; gradient_update_records=resume_payload["gradient_update_records"]
@@ -407,7 +464,8 @@ for stage_index,stage_spec in enumerate(stage_definitions):
             for radial_family in ("radial_coulomb","radial_oscillator"):
                 family_rows=[record for record in validation_rows if str(record["family"])==radial_family]
                 if family_rows:
-                    family_val=validation_summary(model,make_loader(family_rows,shuffle=False),active_states,False)
+                    # Same model, batches and active states as the per-family pass in the validation above.
+                    family_val=LAST_FAMILY_VALIDATION[radial_family]
                     radial_monitor[f"val_{radial_family}_fidelity"]=float(family_val["fidelity"])
                     radial_monitor[f"val_{radial_family}_h1"]=float(family_val["h1"])
                     radial_monitor[f"val_{radial_family}_topology_valid_fraction"]=float(
@@ -533,7 +591,12 @@ for stage_index,stage_spec in enumerate(stage_definitions):
         "training_history":cpu_snapshot(training_history),"gradient_update_records":cpu_snapshot(gradient_update_records),
         "literal_last_bundle":cpu_snapshot(LITERAL_LAST_BUNDLE),"best_bundle":cpu_snapshot(best_bundle),
         "rng_state":capture_training_rng_state(loaders["train"]),"stage_state":None}
-    atomic_torch_save(next_stage_payload,resume_path); del next_stage_payload
+    atomic_torch_save(next_stage_payload,resume_path)
+    # Per-stage copy, so a later run can restart from any stage boundary
+    # (see PSI_JEPA_RESUME_STAGE_CHECKPOINT below).
+    atomic_torch_save({**next_stage_payload,"checkpoint_role":"stage_boundary","completed_stage":stage},
+                      OUT/f"stage_checkpoint_after_{stage}.pt")
+    del next_stage_payload
 training_history=pd.DataFrame(training_history); training_history.to_csv(OUT/"training_history.csv",index=False)
 _assert(best_state is not None,"training produced no finite validation-selected checkpoint")
 _assert(LITERAL_LAST_BUNDLE is not None and LITERAL_LAST_BUNDLE["history_row_index"]==len(training_history)-1,"literal-last state was not captured before rollback")

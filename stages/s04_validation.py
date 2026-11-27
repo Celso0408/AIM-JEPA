@@ -883,7 +883,8 @@ def test_topology_configuration_and_parameters():
             not bool(decoder_parameter_counts.parameter_matched.any()),"decoder parameter accounting is incomplete")
     _assert(int(decoder_parameter_counts.total_parameters.nunique())>1,"parameter difference was hidden")
     invalid=({"decoder_type":"unknown"},{"phase_q_min":0.0},{"phase_q_min":float("nan")},
-             {"phase_logit_clip":float("inf")},{"amplitude_log_clip":0.0},{"amplitude_log_clip":float("nan")},
+             {"phase_logit_clip":float("inf")},{"phase_gauge_offset":float("nan")},
+             {"amplitude_log_clip":0.0},{"amplitude_log_clip":float("nan")},
              {"minimum_intervals_per_lobe":1},{"minimum_intervals_per_lobe":2.5},
              {"topology_min_lobe_mass":float("nan")},{"topology_node_loss_weight":-1.0},
              {"topology_phase_cdf_loss_weight":-1.0},{"topology_log_amplitude_loss_weight":float("nan")},
@@ -1538,8 +1539,8 @@ def continuous_topology_field_oracle(record:Mapping[str,Any],return_fields:bool=
         if np.any(phase_density<=0): raise AssertionError(f"topology oracle phase is not strict for state {state}")
         density_ratios.append(float(phase_density.max()/phase_density.min()))
         maximum_phase_increments.append(float(np.diff(theta).max()))
-    raw_min=CFG.phase_q_min+float(np.logaddexp(0.0,-CFG.phase_logit_clip))
-    raw_max=CFG.phase_q_min+float(np.logaddexp(0.0, CFG.phase_logit_clip))
+    raw_min=CFG.phase_q_min+float(np.logaddexp(0.0,CFG.phase_gauge_offset-CFG.phase_logit_clip))
+    raw_max=CFG.phase_q_min+float(np.logaddexp(0.0,CFG.phase_gauge_offset+CFG.phase_logit_clip))
     result={"mean_fidelity":float(np.mean(fidelities)),"minimum_state_fidelity":float(np.min(fidelities)),
             "per_state_fidelity":[float(value) for value in fidelities],
             "maximum_clipped_probability_mass":float(np.max(clipped_masses)),
